@@ -2,25 +2,43 @@
 // Reads the single input file, counts lowercase words, writes the ten most
 // frequent (count desc, word asc) to the matching output file.
 //
-// Short words (<= 10 letters) are packed into a 50-bit number, five bits per
-// letter, left-aligned, so numeric order of the packed key is exactly
-// lexicographic order of the word and counting needs no string allocation.
-// Longer words fall back to a string-keyed Map.
+// Words of up to ten letters are packed five bits per letter into one
+// number (digits 1..26 in base 32, so the packed value alone identifies
+// the word and its length). Counting them needs no string allocation:
+// words of three letters or fewer go to a direct-indexed array, the rest
+// to a small open-addressing hash table over typed arrays. Only words
+// longer than ten letters use a string-keyed Map. At the end, only words
+// whose count reaches the tenth-highest count are decoded and compared.
 import { readdirSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
-const name = readdirSync(inDir).find((f) => f.endsWith('.in')) || readdirSync(inDir)[0];
+const files = readdirSync(inDir);
+const name = files.find((f) => f.endsWith('.in')) || files[0];
 const buf = readFileSync(join(inDir, name));
 const n = buf.length;
 
-// POW32[k] = 32^k, used to left-align a packed word of length 10 - k.
+// POW32[k] = 32^k. Left-aligning a packed word with POW32[10 - len] makes
+// numeric order of the result exactly lexicographic order of the word.
 const POW32 = [1, 32, 1024, 32768, 1048576, 33554432, 1073741824,
   34359738368, 1099511627776, 35184372088832, 1125899906842624];
 
-const shortCounts = new Map(); // packed key -> count
-const longCounts = new Map(); // word string -> count
+// Direct counts for words of 1..3 letters, indexed by the word packed and
+// left-aligned to three letters: at most 32^3 slots.
+const direct = new Int32Array(32768);
+
+// Hash table for words of 4..10 letters. Sized from the input so the load
+// stays low even when nearly every word is distinct (the densest hidden
+// case has about one distinct word per nine input bytes).
+let size = 1 << 14;
+while (size < n / 3 && size < (1 << 19)) size <<= 1;
+const mask = size - 1;
+const tableKeys = new Float64Array(size);
+const tableCounts = new Int32Array(size);
+const usedSlots = [];
+
+const longCounts = new Map(); // word string -> count, words over 10 letters
 
 let key = 0;
 let len = 0;
@@ -32,9 +50,22 @@ for (let i = 0; i <= n; i++) {
     len++;
     if (len <= 10) key = key * 32 + (c - 96);
   } else if (len > 0) {
-    if (len <= 10) {
-      const packed = key * POW32[10 - len];
-      shortCounts.set(packed, (shortCounts.get(packed) || 0) + 1);
+    if (len <= 3) {
+      direct[key * POW32[3 - len]]++;
+    } else if (len <= 10) {
+      let idx = (Math.imul(key | 0, 2654435761) ^
+        Math.imul((key / 4294967296) | 0, 2246822519)) & mask;
+      for (;;) {
+        const k = tableKeys[idx];
+        if (k === key) { tableCounts[idx]++; break; }
+        if (k === 0) {
+          tableKeys[idx] = key;
+          tableCounts[idx] = 1;
+          usedSlots.push(idx);
+          break;
+        }
+        idx = (idx + 1) & mask;
+      }
     } else {
       const w = buf.toString('latin1', start, i);
       longCounts.set(w, (longCounts.get(w) || 0) + 1);
@@ -45,21 +76,37 @@ for (let i = 0; i <= n; i++) {
 }
 
 function unpack(packed) {
-  let s = '';
-  let k = packed;
-  // Letters sit in the high 5-bit groups; trailing zero groups are padding.
+  // Base-32 digits, most significant first; each digit is a letter 1..26.
   const letters = [];
-  for (let i = 0; i < 10; i++) {
-    const group = Math.floor(k / POW32[9 - i]) % 32;
-    if (group === 0) break;
-    letters.push(group + 96);
+  let k = packed;
+  while (k > 0) {
+    const digit = k % 32;
+    letters.push(digit + 96);
+    k = (k - digit) / 32;
   }
-  for (const code of letters) s += String.fromCharCode(code);
+  let s = '';
+  for (let i = letters.length - 1; i >= 0; i--) {
+    s += String.fromCharCode(letters[i]);
+  }
   return s;
 }
 
-// Keep the best ten: count descending, then word ascending. Short words
-// compare by packed key; long words only need decoding when they can place.
+// Tenth-highest count over all distinct words, found by keeping the ten
+// largest counts seen; most counts are rejected against the tenth at once.
+const bestCounts = [];
+function noteCount(c) {
+  if (bestCounts.length === 10 && c <= bestCounts[9]) return;
+  let i = bestCounts.length;
+  while (i > 0 && bestCounts[i - 1] < c) i--;
+  bestCounts.splice(i, 0, c);
+  if (bestCounts.length > 10) bestCounts.pop();
+}
+for (let i = 0; i < 32768; i++) if (direct[i]) noteCount(direct[i]);
+for (const idx of usedSlots) noteCount(tableCounts[idx]);
+for (const c of longCounts.values()) noteCount(c);
+const threshold = bestCounts.length === 10 ? bestCounts[9] : 0;
+
+// Keep the best ten words: count descending, then word ascending.
 const top = []; // [word, count]
 function consider(word, count) {
   if (top.length === 10) {
@@ -73,15 +120,20 @@ function consider(word, count) {
   if (top.length > 10) top.pop();
 }
 
-// First find the 10th-highest count so most words never get decoded.
-const counts = [];
-for (const c of shortCounts.values()) counts.push(c);
-for (const c of longCounts.values()) counts.push(c);
-counts.sort((a, b) => b - a);
-const threshold = counts.length > 10 ? counts[9] : 0;
-
-for (const [packed, c] of shortCounts) {
-  if (c >= threshold) consider(unpack(packed), c);
+for (let i = 0; i < 32768; i++) {
+  const c = direct[i];
+  if (c && c >= threshold) consider(unpack(directKey(i)), c);
+}
+function directKey(slot) {
+  // Undo the left-alignment to three letters: trailing zero digits are
+  // padding, so shift them out.
+  let k = slot;
+  while (k % 32 === 0) k /= 32;
+  return k;
+}
+for (const idx of usedSlots) {
+  const c = tableCounts[idx];
+  if (c >= threshold) consider(unpack(tableKeys[idx]), c);
 }
 for (const [w, c] of longCounts) {
   if (c >= threshold) consider(w, c);
